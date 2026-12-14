@@ -14,6 +14,8 @@
     <string name="speaker_off">Turn speaker off</string>
     <string name="speaker_on">Speaker on</string>
     <string name="host">Host</string>
+    <string name="lan_host">LAN</string>
+    <string name="lan_host_hint">192.168.x.x</string>
     <string name="hold">Hold</string>
     <string name="resume">Resume</string>
     <string name="on_hold">On hold</string>

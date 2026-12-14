@@ -665,7 +665,7 @@ class MainActivity : AppCompatActivity() {
         CallBus.held = false
         CallBus.publish("setup", getString(R.string.calling))
         render()
-        CallService.start(this, CallService.ACTION_DIAL, host(), token(), number, null)
+        CallService.start(this, CallService.ACTION_DIAL, hostsForCall(), token(), number, null)
     }
 
     private fun answerCall() {
@@ -679,7 +679,7 @@ class MainActivity : AppCompatActivity() {
         CallBus.held = false
         CallBus.publish("setup", getString(R.string.calling))
         render()
-        CallService.start(this, CallService.ACTION_ANSWER, host(), token(), null, id)
+        CallService.start(this, CallService.ACTION_ANSWER, hostsForCall(), token(), null, id)
     }
 
     private fun declineCall() {
@@ -687,7 +687,7 @@ class MainActivity : AppCompatActivity() {
         val tab = token()
         work.execute {
             val phone = try {
-                PhoneClient(host(), tab)
+                PhoneClient(hostsForCall(), tab)
             } catch (error: Exception) {
                 main.post {
                     if (isDestroyed) return@post
@@ -716,30 +716,114 @@ class MainActivity : AppCompatActivity() {
         return getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_HOST, null)?.trim().orEmpty()
     }
 
-    private fun editHost() {
-        if (onCallScreen()) return
-        val input = EditText(this).apply {
+    private fun lanHost(): String {
+        return getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_LAN_HOST, null)?.trim().orEmpty()
+    }
+
+    private fun discoveredLan(): List<String> {
+        val primary = host()
+        return getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_LAN_DISCOVERED, null)
+            .orEmpty()
+            .split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it != primary && PhoneClient.isLanAddress(it) }
+    }
+
+    private fun hosts(): List<String> {
+        val primary = host()
+        if (primary.isEmpty()) return emptyList()
+        val extras = buildList {
+            lanHost().takeIf { it.isNotEmpty() }?.let { add(it) }
+            addAll(discoveredLan())
+        }
+        return (listOf(primary) + extras).distinct()
+    }
+
+    private fun hostsForCall(): List<String> {
+        val all = hosts()
+        val active = poller?.host
+        if (active != null && all.contains(active)) return listOf(active) + all.filter { it != active }
+        return all
+    }
+
+    private fun rememberLan(addresses: List<String>) {
+        val primary = host()
+        val lan = addresses.mapNotNull {
+            try {
+                PhoneClient.cleanHost(it)
+            } catch (_: Exception) {
+                null
+            }
+        }.filter { it != primary && PhoneClient.isLanAddress(it) }.distinct()
+        if (lan.isEmpty()) return
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_LAN_DISCOVERED, lan.joinToString(",")).apply()
+    }
+
+    private fun hostInput(value: String, hint: String): EditText {
+        val pad = dp(16)
+        return EditText(this).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            setText(host())
-            hint = getString(R.string.host)
+            setText(value)
+            this.hint = hint
             setSelection(text?.length ?: 0)
             background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_search)
-            val pad = dp(16)
             setPadding(pad, pad, pad, pad)
             setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text))
             setHintTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_faint))
         }
+    }
+
+    private fun hostLabel(text: String): TextView {
+        return TextView(this).apply {
+            this.text = text
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_muted))
+            textSize = 13f
+            setPadding(dp(4), 0, dp(4), dp(6))
+        }
+    }
+
+    private fun editHost() {
+        if (onCallScreen()) return
+        val primary = hostInput(host(), getString(R.string.host))
+        val lan = hostInput(lanHost(), getString(R.string.lan_host_hint))
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = dp(20)
+            setPadding(pad, dp(8), pad, 0)
+            addView(hostLabel(getString(R.string.host)))
+            addView(primary)
+            addView(
+                hostLabel(getString(R.string.lan_host)),
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(14) },
+            )
+            addView(lan)
+        }
         AlertDialog.Builder(this)
             .setTitle(R.string.host)
-            .setView(input)
+            .setView(column)
             .setPositiveButton(android.R.string.ok) { _, _ ->
                 val saved = try {
-                    PhoneClient.cleanHost(input.text?.toString().orEmpty())
+                    PhoneClient.cleanHost(primary.text?.toString().orEmpty())
                 } catch (error: Exception) {
                     showStatus(error.message ?: getString(R.string.set_host), StatusTone.WARN)
                     return@setPositiveButton
                 }
-                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_HOST, saved).apply()
+                val savedLan = lan.text?.toString().orEmpty().trim().let { value ->
+                    if (value.isEmpty()) "" else try {
+                        PhoneClient.cleanHost(value)
+                    } catch (error: Exception) {
+                        showStatus(error.message ?: getString(R.string.set_host), StatusTone.WARN)
+                        return@setPositiveButton
+                    }
+                }
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putString(KEY_HOST, saved)
+                    .putString(KEY_LAN_HOST, savedLan.takeIf { it.isNotEmpty() })
+                    .remove(KEY_LAN_DISCOVERED)
+                    .apply()
                 poller?.close()
                 poller = null
                 line = null
@@ -751,8 +835,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refresh() {
-        val address = host()
-        if (address.isEmpty()) {
+        val targets = hosts()
+        if (targets.isEmpty()) {
             main.post {
                 if (isDestroyed) return@post
                 if (!onCallScreen()) showStatus(getString(R.string.set_host), StatusTone.WARN)
@@ -765,11 +849,11 @@ class MainActivity : AppCompatActivity() {
         work.execute {
             val phone = try {
                 val existing = poller
-                if (existing != null && existing.host == PhoneClient.cleanHost(address)) {
+                if (existing != null && existing.targets == targets) {
                     existing
                 } else {
                     existing?.close()
-                    PhoneClient(address, tab).also { poller = it }
+                    PhoneClient(targets, tab).also { poller = it }
                 }
             } catch (error: Exception) {
                 main.post {
@@ -789,6 +873,7 @@ class MainActivity : AppCompatActivity() {
             }
             main.post {
                 if (isDestroyed) return@post
+                rememberLan(next.addresses)
                 line = next
                 render()
             }
@@ -1151,6 +1236,8 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val PREFS = "airfiber"
         private const val KEY_HOST = "host"
+        private const val KEY_LAN_HOST = "lan_host"
+        private const val KEY_LAN_DISCOVERED = "lan_discovered"
         private const val KEY_TOKEN = "token"
         private const val STATE_PAGE = "page"
         private const val STATE_FILTER = "filter"

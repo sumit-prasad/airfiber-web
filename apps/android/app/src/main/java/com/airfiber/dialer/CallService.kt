@@ -108,7 +108,7 @@ class CallService : Service() {
                 )
                 if (alreadyDialing) return START_NOT_STICKY
                 commandStartId = startId
-                val host = intent.getStringExtra(EXTRA_HOST).orEmpty()
+                val hosts = PhoneClient.splitHosts(intent.getStringExtra(EXTRA_HOST).orEmpty())
                 val token = intent.getStringExtra(EXTRA_TOKEN).orEmpty()
                 val number = intent.getStringExtra(EXTRA_NUMBER)
                 val incomingId = intent.getStringExtra(EXTRA_CALL_ID)
@@ -121,7 +121,7 @@ class CallService : Service() {
                 CallBus.publish("setup", "Calling")
                 tasks().execute {
                     try {
-                        val phone = PhoneClient(host, token)
+                        val phone = PhoneClient(hosts, token)
                         client = phone
                         val status = if (intent.action == ACTION_DIAL) {
                             phone.dial(number.orEmpty())
@@ -342,9 +342,9 @@ class CallService : Service() {
         private const val CHANNEL_ID = "calls"
         private const val NOTIFICATION_ID = 7
 
-        fun start(context: Context, action: String, host: String, token: String, number: String?, callId: String?) {
+        fun start(context: Context, action: String, hosts: List<String>, token: String, number: String?, callId: String?) {
             val intent = Intent(context, CallService::class.java).setAction(action)
-                .putExtra(EXTRA_HOST, host)
+                .putExtra(EXTRA_HOST, hosts.joinToString(","))
                 .putExtra(EXTRA_TOKEN, token)
                 .putExtra(EXTRA_NUMBER, number)
                 .putExtra(EXTRA_CALL_ID, callId)
@@ -384,8 +384,9 @@ private class CallAudio(
             .createAudioDeviceModule()
         audioDevice = module
         val options = PeerConnectionFactory.Options()
-        options.networkIgnoreMask = PeerConnectionFactory.Options.ADAPTER_TYPE_CELLULAR or
-            PeerConnectionFactory.Options.ADAPTER_TYPE_VPN
+        // Cellular addresses are never reachable. VPN stays included so Tailscale's
+        // tun interface (100.x) can carry call audio off the home LAN.
+        options.networkIgnoreMask = PeerConnectionFactory.Options.ADAPTER_TYPE_CELLULAR
         val created = PeerConnectionFactory.builder()
             .setOptions(options)
             .setAudioDeviceModule(module)
@@ -599,6 +600,7 @@ private class CallAudio(
                 if (initialized) return
                 PeerConnectionFactory.initialize(
                     PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
+                        .setFieldTrials("WebRTC-HideLocalIpsWithMdns/Disabled/")
                         .createInitializationOptions(),
                 )
                 initialized = true
