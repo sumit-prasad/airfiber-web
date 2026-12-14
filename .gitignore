@@ -13,3 +13,17 @@ routeTree.gen.ts
 /data/
 
 /airfiber-root.crt
+
+# Android
+apps/android/.gradle/
+apps/android/.kotlin/
+apps/android/.idea/
+apps/android/.cxx/
+apps/android/.externalNativeBuild/
+apps/android/local.properties
+apps/android/captures/
+apps/android/**/build/
+apps/android/*.iml
+apps/android/**/*.iml
+apps/android/**/*.apk
+apps/android/**/*.aab
