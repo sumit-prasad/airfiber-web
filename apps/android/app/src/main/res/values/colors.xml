@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg">#F4F6F4</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="text">#14201A</color>
+    <color name="text_muted">#5C6E65</color>
+    <color name="text_faint">#8A9C93</color>
+    <color name="accent">#0E7A43</color>
+    <color name="accent_soft">#E4F6EB</color>
+    <color name="call">#12924E</color>
+    <color name="on_call">#FFFFFF</color>
+    <color name="danger">#D23C3C</color>
+    <color name="missed">#C62828</color>
+    <color name="key">#E5EEE8</color>
+    <color name="control">#E5EEE8</color>
+    <color name="control_on">#12382A</color>
+    <color name="on_control_on">#F4FBF7</color>
+    <color name="ripple">#1A14201A</color>
+    <color name="ripple_on_control">#33FFFFFF</color>
+    <color name="chip">#E6EEE9</color>
+    <color name="chip_selected">#D9F3E4</color>
+    <color name="hairline">#DCE6E0</color>
+    <color name="status_ok">#0E7A43</color>
+    <color name="status_warn">#8C5E12</color>
+    <color name="search_fill">#E7EFEA</color>
+</resources>

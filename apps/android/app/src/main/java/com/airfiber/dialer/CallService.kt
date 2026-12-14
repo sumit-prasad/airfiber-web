@@ -45,6 +45,7 @@ object CallBus {
     @Volatile var connectedAt: Long = 0
     @Volatile var speakerOn: Boolean = false
     @Volatile var muted: Boolean = false
+    @Volatile var held: Boolean = false
 
     var listener: (() -> Unit)? = null
     private val main = Handler(Looper.getMainLooper())
@@ -80,7 +81,14 @@ class CallService : Service() {
                 CallBus.speakerOn = !CallBus.speakerOn
                 audio?.setSpeaker(CallBus.speakerOn)
                 CallBus.refresh()
-                updateNotification(if (CallBus.speakerOn) "Speaker on" else "In call")
+                updateNotification(callNotice())
+            }
+            ACTION_HOLD -> {
+                if (CallBus.phase != "setup" && CallBus.phase != "live") return START_NOT_STICKY
+                CallBus.held = !CallBus.held
+                audio?.setHeld(CallBus.held)
+                CallBus.refresh()
+                updateNotification(callNotice())
             }
             ACTION_MUTE -> {
                 CallBus.muted = !CallBus.muted
@@ -91,7 +99,13 @@ class CallService : Service() {
                 // The activity marks the call as setup before this runs. Android kills the process
                 // if this start returns without startForeground, so that promotion happens first.
                 val alreadyDialing = !dialing.compareAndSet(false, true)
-                showOngoing(if (alreadyDialing) CallBus.message.ifBlank { "Call in progress" } else "Connecting call audio")
+                showOngoing(
+                    if (alreadyDialing) {
+                        CallBus.message.ifBlank { getString(R.string.call_in_progress) }
+                    } else {
+                        getString(R.string.connecting_audio)
+                    },
+                )
                 if (alreadyDialing) return START_NOT_STICKY
                 commandStartId = startId
                 val host = intent.getStringExtra(EXTRA_HOST).orEmpty()
@@ -101,6 +115,7 @@ class CallService : Service() {
                 closed.set(false)
                 CallBus.speakerOn = false
                 CallBus.muted = false
+                CallBus.held = false
                 CallBus.connectedAt = 0
                 CallBus.lineState = "calling"
                 CallBus.publish("setup", "Calling")
@@ -142,7 +157,7 @@ class CallService : Service() {
                             return@execute
                         }
                         CallBus.publish("live", "")
-                        updateNotification(if (CallBus.lineState == "active") "In call" else "Ringing")
+                        updateNotification(callNotice())
                     } catch (error: Exception) {
                         if (closed.get() || error.message == "Call ended") return@execute
                         Log.e(TAG, "Call failed", error)
@@ -186,7 +201,7 @@ class CallService : Service() {
                         val party = PhoneClient.displayRemote(status.remote)
                         if (CallBus.party.isBlank() && party != "Unknown caller") CallBus.party = party
                         if (CallBus.phase == "setup" || CallBus.phase == "live") CallBus.refresh()
-                        updateNotification(if (status.state == "active") "In call" else if (status.state == "ringing") "Ringing" else "Calling")
+                        updateNotification(callNotice())
                     } else {
                         finishCall(PhoneClient.endedText(status.reason))
                         return@execute
@@ -216,6 +231,7 @@ class CallService : Service() {
         CallBus.connectedAt = 0
         CallBus.muted = false
         CallBus.speakerOn = false
+        CallBus.held = false
         CallBus.publish("ended", endMessage)
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         if (phone != null && id != null) {
@@ -249,6 +265,9 @@ class CallService : Service() {
         CallBus.callId = null
         CallBus.lineState = "idle"
         CallBus.connectedAt = 0
+        CallBus.muted = false
+        CallBus.speakerOn = false
+        CallBus.held = false
         CallBus.publish("error", text)
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         val stopId = commandStartId
@@ -271,7 +290,21 @@ class CallService : Service() {
         manager.notify(NOTIFICATION_ID, notification(text))
     }
 
+    private fun callNotice(): String = when {
+        CallBus.held -> getString(R.string.on_hold)
+        CallBus.lineState == "ringing" -> getString(R.string.ringing)
+        CallBus.speakerOn -> getString(R.string.speaker_on)
+        CallBus.lineState == "active" -> getString(R.string.in_call)
+        else -> getString(R.string.calling)
+    }
+
     private fun notification(text: String): Notification {
+        val open = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         val hangup = PendingIntent.getService(
             this,
             1,
@@ -282,6 +315,7 @@ class CallService : Service() {
             .setSmallIcon(R.drawable.ic_stat_call)
             .setContentTitle("Airfiber")
             .setContentText(text)
+            .setContentIntent(open)
             .setOngoing(true)
             .addAction(0, getString(R.string.hang_up), hangup)
             .build()
@@ -299,6 +333,7 @@ class CallService : Service() {
         const val ACTION_HANGUP = "com.airfiber.dialer.HANGUP"
         const val ACTION_SPEAKER = "com.airfiber.dialer.SPEAKER"
         const val ACTION_MUTE = "com.airfiber.dialer.MUTE"
+        const val ACTION_HOLD = "com.airfiber.dialer.HOLD"
         const val EXTRA_HOST = "host"
         const val EXTRA_TOKEN = "token"
         const val EXTRA_NUMBER = "number"
@@ -335,6 +370,7 @@ private class CallAudio(
     private var peer: PeerConnection? = null
     private var localSource: AudioSource? = null
     private var localTrack: AudioTrack? = null
+    private val remoteTracks = java.util.concurrent.CopyOnWriteArrayList<AudioTrack>()
 
     fun start(callId: String) {
         previousMode = audioManager.mode
@@ -367,7 +403,7 @@ private class CallAudio(
         localSource = source
         val track = created.createAudioTrack("mic", source)
         localTrack = track
-        track.setEnabled(!CallBus.muted)
+        applyTalkState()
         connection.addTrack(track, listOf("call"))
         setLocalOffer(connection)
         if (running.get() && connection.iceGatheringState() != PeerConnection.IceGatheringState.COMPLETE) {
@@ -389,10 +425,22 @@ private class CallAudio(
         }
         if (!running.get()) throw PhoneException("Call ended")
         established.set(true)
+        applyTalkState()
     }
 
     fun setMuted(muted: Boolean) {
-        localTrack?.setEnabled(!muted)
+        CallBus.muted = muted
+        applyTalkState()
+    }
+
+    fun setHeld(held: Boolean) {
+        CallBus.held = held
+        applyTalkState()
+    }
+
+    private fun applyTalkState() {
+        localTrack?.setEnabled(!CallBus.muted && !CallBus.held)
+        remoteTracks.forEach { it.setEnabled(!CallBus.held) }
     }
 
     fun setSpeaker(on: Boolean) {
@@ -413,6 +461,7 @@ private class CallAudio(
             restoreAudioMode()
             return
         }
+        remoteTracks.clear()
         try {
             peer?.dispose()
         } catch (_: Exception) {
@@ -467,8 +516,18 @@ private class CallAudio(
         override fun onRemoveStream(stream: MediaStream) = Unit
         override fun onDataChannel(channel: DataChannel) = Unit
         override fun onRenegotiationNeeded() = Unit
-        override fun onAddTrack(receiver: RtpReceiver, mediaStreams: Array<out MediaStream>) = Unit
-        override fun onTrack(transceiver: RtpTransceiver) = Unit
+        override fun onAddTrack(receiver: RtpReceiver, mediaStreams: Array<out MediaStream>) {
+            rememberRemote(receiver.track())
+        }
+        override fun onTrack(transceiver: RtpTransceiver) {
+            rememberRemote(transceiver.receiver.track())
+        }
+    }
+
+    private fun rememberRemote(track: org.webrtc.MediaStreamTrack?) {
+        if (!running.get() || track !is AudioTrack || remoteTracks.contains(track)) return
+        remoteTracks.add(track)
+        track.setEnabled(!CallBus.held)
     }
 
     private fun endFromNetwork() {

@@ -1,64 +1,132 @@
 package com.airfiber.dialer
 
 import android.Manifest
+import android.animation.Animator
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
+import android.content.res.ColorStateList
+import android.content.res.Configuration
+import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
-import android.text.InputType
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.provider.ContactsContract
 import android.text.Editable
+import android.text.InputType
 import android.text.TextWatcher
-import android.text.format.DateFormat
+import android.text.format.DateUtils
+import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.View
-import android.widget.Button
+import android.view.animation.AccelerateDecelerateInterpolator
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageButton
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import java.security.SecureRandom
-import java.util.Date
+import java.util.Calendar
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
+    private enum class Page { KEYPAD, RECENTS, CONTACTS, FAVORITES }
+    private enum class StatusTone { OK, WARN, BAD, MUTED }
+
     private val main = Handler(Looper.getMainLooper())
     private val work = Executors.newSingleThreadExecutor()
+    private val lookup = Executors.newSingleThreadExecutor()
     private lateinit var dialer: View
     private lateinit var callScreen: View
     private lateinit var statusView: TextView
     private lateinit var numberField: EditText
-    private lateinit var contactsButton: Button
-    private lateinit var callButton: Button
-    private lateinit var recentLabel: TextView
-    private lateinit var history: LinearLayout
+    private lateinit var backspace: ImageButton
+    private lateinit var matchName: TextView
+    private lateinit var suggestions: LinearLayout
+    private lateinit var keypad: LinearLayout
+    private lateinit var callButton: ImageButton
+    private lateinit var pageKeypad: View
+    private lateinit var pageRecents: View
+    private lateinit var pageContacts: View
+    private lateinit var pageFavorites: View
+    private lateinit var history: RecyclerView
+    private lateinit var recentEmpty: TextView
+    private lateinit var filterAll: TextView
+    private lateinit var filterMissed: TextView
+    private lateinit var contactQuery: EditText
+    private lateinit var contactList: RecyclerView
+    private lateinit var contactsEmpty: View
+    private lateinit var contactsEmptyText: TextView
+    private lateinit var allowContacts: View
+    private lateinit var favoriteList: RecyclerView
+    private lateinit var favoritesEmpty: TextView
+    private lateinit var tabKeypad: View
+    private lateinit var tabKeypadIcon: ImageView
+    private lateinit var tabKeypadLabel: TextView
+    private lateinit var tabRecents: View
+    private lateinit var tabRecentsIcon: ImageView
+    private lateinit var tabRecentsLabel: TextView
+    private lateinit var missedDot: View
+    private lateinit var tabContacts: View
+    private lateinit var tabContactsIcon: ImageView
+    private lateinit var tabContactsLabel: TextView
+    private lateinit var tabFavorites: View
+    private lateinit var tabFavoritesIcon: ImageView
+    private lateinit var tabFavoritesLabel: TextView
+    private lateinit var pulseRing: View
+    private lateinit var avatarPhoto: ImageView
     private lateinit var avatar: TextView
     private lateinit var peerView: TextView
+    private lateinit var peerNumber: TextView
     private lateinit var callStateView: TextView
     private lateinit var callControls: View
-    private lateinit var muteButton: Button
-    private lateinit var speakerButton: Button
-    private lateinit var hangupButton: Button
+    private lateinit var muteButton: ImageButton
+    private lateinit var muteLabel: TextView
+    private lateinit var holdButton: ImageButton
+    private lateinit var holdLabel: TextView
+    private lateinit var speakerButton: ImageButton
+    private lateinit var speakerLabel: TextView
+    private lateinit var hangupButton: View
     private lateinit var incomingActions: View
-    private lateinit var answerButton: Button
-    private lateinit var declineButton: Button
+    private lateinit var answerButton: ImageButton
+    private lateinit var declineButton: ImageButton
+    private lateinit var favorites: FavoritesStore
+    private val recentAdapter = PeopleAdapter(::openPerson, ::callPerson, ::toggleFavorite)
+    private val contactAdapter = PeopleAdapter(::openPerson, ::callPerson, ::toggleFavorite)
+    private val favoriteAdapter = PeopleAdapter(::openPerson, ::callPerson, ::toggleFavorite)
     private var line: LineStatus? = null
     private var pending: (() -> Unit)? = null
     private var poller: PhoneClient? = null
     private var partyName: String? = null
     private var namingFromCode = false
     private var endedAt = 0L
+    private var page: Page? = null
+    private var historyFilter = "all"
+    private var historyCache: List<RecentCall> = emptyList()
+    private var historySignature = ""
+    private var historyReady = false
+    private var suggestionSignature = ""
+    private var suggestGeneration = 0
+    @Volatile private var directory: List<PhoneContact> = emptyList()
+    private var contactsLoadedAt = 0L
+    private var callVisible: Boolean? = null
+    private var pulsing = false
+    private val pulseAnimators = ArrayList<Animator>()
 
     private val micPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         val action = pending
         pending = null
-        if (granted) action?.invoke() else statusView.text = "Microphone permission is required to call"
+        if (granted) action?.invoke() else showStatus(getString(R.string.mic_required), StatusTone.WARN)
     }
 
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { _ ->
@@ -67,18 +135,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private val contactsPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) openContacts() else statusView.text = "Contacts permission is required to pick a number"
-    }
-
-    private val pickPhone = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        if (result.resultCode != RESULT_OK) return@registerForActivityResult
-        val uri = result.data?.data ?: return@registerForActivityResult
-        val picked = readContact(uri)
-        if (picked == null) {
-            statusView.text = "Could not read that contact's number"
-            return@registerForActivityResult
-        }
-        setNumber(picked.first, picked.second)
+        if (granted) ensureContacts(force = true) else showStatus(getString(R.string.contacts_required), StatusTone.WARN)
     }
 
     private val poll = object : Runnable {
@@ -110,63 +167,24 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
-        dialer = findViewById(R.id.dialer)
-        callScreen = findViewById(R.id.callScreen)
-        statusView = findViewById(R.id.status)
-        numberField = findViewById(R.id.number)
-        contactsButton = findViewById(R.id.contacts)
-        callButton = findViewById(R.id.call)
-        recentLabel = findViewById(R.id.recentLabel)
-        history = findViewById(R.id.history)
-        avatar = findViewById(R.id.avatar)
-        peerView = findViewById(R.id.peer)
-        callStateView = findViewById(R.id.callState)
-        callControls = findViewById(R.id.callControls)
-        muteButton = findViewById(R.id.mute)
-        speakerButton = findViewById(R.id.speaker)
-        hangupButton = findViewById(R.id.hangup)
-        incomingActions = findViewById(R.id.incomingActions)
-        answerButton = findViewById(R.id.answer)
-        declineButton = findViewById(R.id.decline)
-
+        applySystemBars()
+        bindViews()
+        favorites = FavoritesStore(getSharedPreferences(PREFS, MODE_PRIVATE))
+        buildKeypad()
+        wireActions()
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
         if (prefs.getString(KEY_TOKEN, null) == null) {
             prefs.edit().putString(KEY_TOKEN, newToken()).apply()
         }
-
-        numberField.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-            override fun afterTextChanged(s: Editable?) {
-                if (!namingFromCode) partyName = null
-                if (CallBus.phase == "error") CallBus.phase = "idle"
-                render()
-            }
-        })
-
-        listOf(
-            R.id.digit1 to "1", R.id.digit2 to "2", R.id.digit3 to "3",
-            R.id.digit4 to "4", R.id.digit5 to "5", R.id.digit6 to "6",
-            R.id.digit7 to "7", R.id.digit8 to "8", R.id.digit9 to "9",
-            R.id.digitStar to "*", R.id.digit0 to "0",
-        ).forEach { (id, digit) ->
-            findViewById<Button>(id).setOnClickListener { insertDigit(digit) }
-        }
-        findViewById<Button>(R.id.backspace).setOnClickListener { deleteDigit() }
-        contactsButton.setOnClickListener { openContacts() }
-        findViewById<Button>(R.id.host).setOnClickListener { editHost() }
-        callButton.setOnClickListener { ensurePermissions(::placeCall) }
-        answerButton.setOnClickListener { ensurePermissions(::answerCall) }
-        declineButton.setOnClickListener { declineCall() }
-        hangupButton.setOnClickListener {
-            startService(Intent(this, CallService::class.java).setAction(CallService.ACTION_HANGUP))
-        }
-        speakerButton.setOnClickListener {
-            startService(Intent(this, CallService::class.java).setAction(CallService.ACTION_SPEAKER))
-        }
-        muteButton.setOnClickListener {
-            startService(Intent(this, CallService::class.java).setAction(CallService.ACTION_MUTE))
-        }
+        historyFilter = savedInstanceState?.getString(STATE_FILTER) ?: "all"
+        val restored = savedInstanceState?.getString(STATE_PAGE)?.let { name ->
+            runCatching { Page.valueOf(name) }.getOrNull()
+        } ?: Page.KEYPAD
+        showPage(restored, animate = false)
+        styleFilters()
+        publishRecents()
+        publishContacts()
+        publishFavorites()
     }
 
     override fun onStart() {
@@ -174,6 +192,7 @@ class MainActivity : AppCompatActivity() {
         CallBus.listener = { render() }
         main.post(poll)
         main.post(tick)
+        ensureContacts(force = false)
         render()
     }
 
@@ -181,13 +200,294 @@ class MainActivity : AppCompatActivity() {
         CallBus.listener = null
         main.removeCallbacks(poll)
         main.removeCallbacks(tick)
+        setPulsing(false)
         super.onStop()
     }
 
     override fun onDestroy() {
+        pulseAnimators.forEach { it.cancel() }
+        pulseAnimators.clear()
         work.shutdownNow()
+        lookup.shutdownNow()
         poller?.close()
         super.onDestroy()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        render()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        page?.let { outState.putString(STATE_PAGE, it.name) }
+        outState.putString(STATE_FILTER, historyFilter)
+    }
+
+    private fun bindViews() {
+        dialer = findViewById(R.id.dialer)
+        callScreen = findViewById(R.id.callScreen)
+        statusView = findViewById(R.id.status)
+        numberField = findViewById(R.id.number)
+        backspace = findViewById(R.id.backspace)
+        matchName = findViewById(R.id.matchName)
+        suggestions = findViewById(R.id.suggestions)
+        keypad = findViewById(R.id.keypad)
+        callButton = findViewById(R.id.call)
+        pageKeypad = findViewById(R.id.pageKeypad)
+        pageRecents = findViewById(R.id.pageRecents)
+        pageContacts = findViewById(R.id.pageContacts)
+        pageFavorites = findViewById(R.id.pageFavorites)
+        history = findViewById(R.id.history)
+        recentEmpty = findViewById(R.id.recentEmpty)
+        filterAll = findViewById(R.id.filterAll)
+        filterMissed = findViewById(R.id.filterMissed)
+        contactQuery = findViewById(R.id.contactQuery)
+        contactList = findViewById(R.id.contactList)
+        contactsEmpty = findViewById(R.id.contactsEmpty)
+        contactsEmptyText = findViewById(R.id.contactsEmptyText)
+        allowContacts = findViewById(R.id.allowContacts)
+        favoriteList = findViewById(R.id.favoriteList)
+        favoritesEmpty = findViewById(R.id.favoritesEmpty)
+        tabKeypad = findViewById(R.id.tabKeypad)
+        tabKeypadIcon = findViewById(R.id.tabKeypadIcon)
+        tabKeypadLabel = findViewById(R.id.tabKeypadLabel)
+        tabRecents = findViewById(R.id.tabRecents)
+        tabRecentsIcon = findViewById(R.id.tabRecentsIcon)
+        tabRecentsLabel = findViewById(R.id.tabRecentsLabel)
+        missedDot = findViewById(R.id.missedDot)
+        tabContacts = findViewById(R.id.tabContacts)
+        tabContactsIcon = findViewById(R.id.tabContactsIcon)
+        tabContactsLabel = findViewById(R.id.tabContactsLabel)
+        tabFavorites = findViewById(R.id.tabFavorites)
+        tabFavoritesIcon = findViewById(R.id.tabFavoritesIcon)
+        tabFavoritesLabel = findViewById(R.id.tabFavoritesLabel)
+        pulseRing = findViewById(R.id.pulseRing)
+        avatarPhoto = findViewById(R.id.avatarPhoto)
+        avatar = findViewById(R.id.avatar)
+        peerView = findViewById(R.id.peer)
+        peerNumber = findViewById(R.id.peerNumber)
+        callStateView = findViewById(R.id.callState)
+        callControls = findViewById(R.id.callControls)
+        muteButton = findViewById(R.id.mute)
+        muteLabel = findViewById(R.id.muteLabel)
+        holdButton = findViewById(R.id.hold)
+        holdLabel = findViewById(R.id.holdLabel)
+        speakerButton = findViewById(R.id.speaker)
+        speakerLabel = findViewById(R.id.speakerLabel)
+        hangupButton = findViewById(R.id.hangup)
+        incomingActions = findViewById(R.id.incomingActions)
+        answerButton = findViewById(R.id.answer)
+        declineButton = findViewById(R.id.decline)
+    }
+
+    private fun wireActions() {
+        listOf(history, contactList, favoriteList).forEach { list ->
+            list.layoutManager = LinearLayoutManager(this)
+            list.setHasFixedSize(true)
+            list.itemAnimator = null
+        }
+        history.adapter = recentAdapter
+        contactList.adapter = contactAdapter
+        favoriteList.adapter = favoriteAdapter
+
+        numberField.showSoftInputOnFocus = false
+        numberField.background = null
+        numberField.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                if (!namingFromCode) partyName = null
+                if (CallBus.phase == "error") CallBus.phase = "idle"
+                render()
+                scheduleSuggest()
+            }
+        })
+        contactQuery.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) = publishContacts()
+        })
+        backspace.setOnClickListener {
+            tap(backspace)
+            deleteDigit()
+        }
+        backspace.setOnLongClickListener {
+            if (numberText().isEmpty()) return@setOnLongClickListener false
+            tap(backspace)
+            clearNumber()
+            true
+        }
+        findViewById<View>(R.id.host).setOnClickListener { editHost() }
+        callButton.setOnClickListener {
+            tap(callButton)
+            ensurePermissions(::placeCall)
+        }
+        answerButton.setOnClickListener {
+            tap(answerButton)
+            ensurePermissions(::answerCall)
+        }
+        declineButton.setOnClickListener {
+            tap(declineButton)
+            declineCall()
+        }
+        hangupButton.setOnClickListener {
+            tap(hangupButton)
+            startService(Intent(this, CallService::class.java).setAction(CallService.ACTION_HANGUP))
+        }
+        speakerButton.setOnClickListener {
+            tap(speakerButton)
+            startService(Intent(this, CallService::class.java).setAction(CallService.ACTION_SPEAKER))
+        }
+        muteButton.setOnClickListener {
+            tap(muteButton)
+            startService(Intent(this, CallService::class.java).setAction(CallService.ACTION_MUTE))
+        }
+        holdButton.setOnClickListener {
+            tap(holdButton)
+            startService(Intent(this, CallService::class.java).setAction(CallService.ACTION_HOLD))
+        }
+        tabKeypad.setOnClickListener { showPage(Page.KEYPAD, animate = true) }
+        tabRecents.setOnClickListener { showPage(Page.RECENTS, animate = true) }
+        tabContacts.setOnClickListener { showPage(Page.CONTACTS, animate = true) }
+        tabFavorites.setOnClickListener { showPage(Page.FAVORITES, animate = true) }
+        filterAll.setOnClickListener { setHistoryFilter("all") }
+        filterMissed.setOnClickListener { setHistoryFilter("missed") }
+        allowContacts.setOnClickListener {
+            contactsPermission.launch(Manifest.permission.READ_CONTACTS)
+        }
+        callButton.isEnabled = false
+        callButton.alpha = 0.38f
+    }
+
+    private fun applySystemBars() {
+        val night = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.isAppearanceLightStatusBars = !night
+        controller.isAppearanceLightNavigationBars = !night
+    }
+
+    private fun buildKeypad() {
+        val size = dp(keySizeDp())
+        val digitSize = when {
+            size >= dp(70) -> 30f
+            size >= dp(60) -> 26f
+            else -> 22f
+        }
+        val rows = listOf(
+            listOf(KeySpec("1", "", "1"), KeySpec("2", "ABC", "2, A B C"), KeySpec("3", "DEF", "3, D E F")),
+            listOf(KeySpec("4", "GHI", "4, G H I"), KeySpec("5", "JKL", "5, J K L"), KeySpec("6", "MNO", "6, M N O")),
+            listOf(KeySpec("7", "PQRS", "7, P Q R S"), KeySpec("8", "TUV", "8, T U V"), KeySpec("9", "WXYZ", "9, W X Y Z")),
+            listOf(KeySpec("*", "", "Star"), KeySpec("0", "+", "0"), KeySpec("#", "", "Pound")),
+        )
+        rows.forEach { specs ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+            }
+            specs.forEach { spec ->
+                val cell = layoutInflater.inflate(R.layout.view_key, row, false)
+                val face = cell.findViewById<LinearLayout>(R.id.keyFace)
+                val digit = cell.findViewById<TextView>(R.id.keyDigit)
+                val letters = cell.findViewById<TextView>(R.id.keyLetters)
+                face.layoutParams = FrameLayout.LayoutParams(size, size, Gravity.CENTER)
+                digit.text = spec.digit
+                digit.textSize = digitSize
+                if (spec.letters.isEmpty()) {
+                    letters.visibility = View.GONE
+                } else {
+                    letters.visibility = View.VISIBLE
+                    letters.text = spec.letters
+                    letters.textSize = if (digitSize >= 30f) 10f else 9f
+                }
+                face.contentDescription = spec.description
+                face.isHapticFeedbackEnabled = true
+                face.setOnClickListener {
+                    tap(face)
+                    insertDigit(spec.digit)
+                }
+                if (spec.digit == "0") {
+                    face.setOnLongClickListener {
+                        tap(face)
+                        insertDigit("+")
+                        true
+                    }
+                }
+                row.addView(cell, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            }
+            keypad.addView(row)
+        }
+    }
+
+    private fun showPage(next: Page, animate: Boolean) {
+        if (page == next) return
+        page = next
+        listOf(
+            pageKeypad to Page.KEYPAD,
+            pageRecents to Page.RECENTS,
+            pageContacts to Page.CONTACTS,
+            pageFavorites to Page.FAVORITES,
+        ).forEach { (view, which) ->
+            view.animate().cancel()
+            val show = which == next
+            if (!animate) {
+                view.alpha = 1f
+                view.visibility = if (show) View.VISIBLE else View.GONE
+            } else if (show) {
+                view.alpha = 0f
+                view.visibility = View.VISIBLE
+                view.animate().alpha(1f).setDuration(180).start()
+            } else {
+                view.visibility = View.GONE
+                view.alpha = 1f
+            }
+        }
+        styleTabs()
+        if (next == Page.CONTACTS || next == Page.FAVORITES) ensureContacts(force = false)
+    }
+
+    private fun styleTabs() {
+        styleTab(tabKeypadIcon, tabKeypadLabel, page == Page.KEYPAD)
+        styleTab(tabRecentsIcon, tabRecentsLabel, page == Page.RECENTS)
+        styleTab(tabContactsIcon, tabContactsLabel, page == Page.CONTACTS)
+        styleTab(tabFavoritesIcon, tabFavoritesLabel, page == Page.FAVORITES, R.drawable.ic_star_filled, R.drawable.ic_star)
+    }
+
+    private fun styleTab(
+        icon: ImageView,
+        label: TextView,
+        selected: Boolean,
+        selectedIcon: Int? = null,
+        idleIcon: Int? = null,
+    ) {
+        if (selectedIcon != null && idleIcon != null) icon.setImageResource(if (selected) selectedIcon else idleIcon)
+        val color = ContextCompat.getColor(this, if (selected) R.color.accent else R.color.text_faint)
+        icon.imageTintList = ColorStateList.valueOf(color)
+        label.setTextColor(color)
+        label.typeface = Typeface.create(if (selected) "sans-serif-medium" else "sans-serif", Typeface.NORMAL)
+    }
+
+    private fun setHistoryFilter(filter: String) {
+        if (historyFilter == filter) return
+        historyFilter = filter
+        styleFilters()
+        publishRecents()
+        history.alpha = 0.4f
+        history.animate().alpha(1f).setDuration(160).start()
+    }
+
+    private fun styleFilters() {
+        styleChip(filterAll, historyFilter == "all")
+        styleChip(filterMissed, historyFilter == "missed")
+    }
+
+    private fun styleChip(chip: TextView, selected: Boolean) {
+        chip.setBackgroundResource(if (selected) R.drawable.bg_chip_on else R.drawable.bg_chip)
+        val pad = dp(14)
+        chip.setPadding(pad, 0, pad, 0)
+        chip.setTextColor(ContextCompat.getColor(this, if (selected) R.color.accent else R.color.text_muted))
+        chip.typeface = Typeface.create(if (selected) "sans-serif-medium" else "sans-serif", Typeface.NORMAL)
     }
 
     private fun numberText(): String = numberField.text?.toString().orEmpty()
@@ -212,6 +512,11 @@ class MainActivity : AppCompatActivity() {
         else if (start > 0) editable.delete(start - 1, start)
     }
 
+    private fun clearNumber() {
+        if (onCallScreen()) return
+        numberField.text?.clear()
+    }
+
     private fun setNumber(number: String, name: String?) {
         namingFromCode = true
         partyName = name
@@ -220,42 +525,110 @@ class MainActivity : AppCompatActivity() {
         namingFromCode = false
     }
 
-    private fun openContacts() {
-        if (onCallScreen()) return
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
-            contactsPermission.launch(Manifest.permission.READ_CONTACTS)
+    private fun hasContactsPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+
+    private fun ensureContacts(force: Boolean) {
+        if (!hasContactsPermission()) {
+            if (directory.isNotEmpty()) directory = emptyList()
+            contactsLoadedAt = 0L
+            publishContacts()
+            publishFavorites()
             return
         }
-        try {
-            pickPhone.launch(Intent(Intent.ACTION_PICK, ContactsContract.CommonDataKinds.Phone.CONTENT_URI))
-        } catch (_: android.content.ActivityNotFoundException) {
-            statusView.text = "No contacts app is available"
+        if (!force && directory.isNotEmpty() && SystemClock.elapsedRealtime() - contactsLoadedAt < 60_000L) {
+            publishContacts()
+            publishFavorites()
+            return
+        }
+        lookup.execute {
+            val loaded = ContactsDirectory.load(applicationContext)
+            main.post {
+                if (isDestroyed) return@post
+                directory = loaded
+                contactsLoadedAt = SystemClock.elapsedRealtime()
+                historySignature = ""
+                if (historyReady) showHistory(historyCache)
+                publishContacts()
+                publishFavorites()
+                scheduleSuggest()
+                if (onCallScreen()) render() else updateDialAffordance(line)
+            }
         }
     }
 
-    private fun readContact(uri: Uri): Pair<String, String?>? {
-        return try {
-            contentResolver.query(
-                uri,
-                arrayOf(
-                    ContactsContract.CommonDataKinds.Phone.NUMBER,
-                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
-                ),
-                null,
-                null,
-                null,
-            )?.use { cursor ->
-                if (!cursor.moveToFirst()) return null
-                val numberIndex = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
-                if (numberIndex < 0) return null
-                val number = cursor.getString(numberIndex)?.trim()?.ifEmpty { null } ?: return null
-                val nameIndex = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
-                val name = if (nameIndex < 0) null else cursor.getString(nameIndex)?.trim()?.ifEmpty { null }
-                number to name
-            }
-        } catch (_: SecurityException) {
-            null
+    private fun scheduleSuggest() {
+        val query = numberText()
+        val generation = ++suggestGeneration
+        if (query.isBlank() || !hasContactsPermission()) {
+            showSuggestions(emptyList())
+            return
         }
+        val snapshot = directory
+        lookup.execute {
+            val found = ContactsDirectory.search(snapshot, query, suggestionLimit())
+            main.post {
+                if (isDestroyed || generation != suggestGeneration) return@post
+                showSuggestions(found)
+            }
+        }
+    }
+
+    private fun suggestionLimit(): Int = if (resources.configuration.screenHeightDp < 700) 2 else 3
+
+    private fun showSuggestions(found: List<PhoneContact>) {
+        val signature = found.joinToString("|") { it.name + it.digits }
+        if (signature == suggestionSignature) return
+        suggestionSignature = signature
+        suggestions.removeAllViews()
+        if (found.isEmpty()) {
+            suggestions.visibility = View.GONE
+            return
+        }
+        suggestions.visibility = View.VISIBLE
+        found.forEach { contact ->
+            val row = contactRow(contact, favorites.isFavorite(contact.number), showFavorite = false)
+            val view = layoutInflater.inflate(R.layout.item_person, suggestions, false)
+            PersonBinder.bind(view, row, ::openPerson, ::callPerson, null)
+            suggestions.addView(view)
+        }
+    }
+
+    private fun openPerson(row: PersonRow) {
+        if (onCallScreen()) return
+        setNumber(row.number, row.name ?: row.title)
+        showPage(Page.KEYPAD, animate = true)
+    }
+
+    private fun callPerson(row: PersonRow) {
+        if (onCallScreen()) return
+        setNumber(row.number, row.name ?: row.title)
+        if (host().isEmpty()) {
+            showStatus(getString(R.string.set_host), StatusTone.WARN)
+            showPage(Page.KEYPAD, animate = true)
+            return
+        }
+        if (line?.ownership == "other") {
+            showStatus(getString(R.string.line_busy), StatusTone.WARN)
+            return
+        }
+        if (line?.registered != true) {
+            val detail = line?.registrationStatus?.takeIf { it.isNotBlank() }
+                ?: getString(if (line == null) R.string.connecting else R.string.not_registered)
+            showStatus(detail, if (line == null) StatusTone.MUTED else StatusTone.WARN)
+            showPage(Page.KEYPAD, animate = true)
+            return
+        }
+        ensurePermissions(::placeCall)
+    }
+
+    private fun toggleFavorite(row: PersonRow) {
+        favorites.toggle(row.number, row.name ?: row.title, row.photoUri)
+        publishContacts()
+        publishFavorites()
+        publishRecents()
+        suggestionSignature = ""
+        scheduleSuggest()
     }
 
     private fun ensurePermissions(action: () -> Unit) {
@@ -277,11 +650,11 @@ class MainActivity : AppCompatActivity() {
     private fun placeCall() {
         val number = numberText().trim()
         if (host().isEmpty()) {
-            statusView.text = "Set the host"
+            showStatus(getString(R.string.set_host), StatusTone.WARN)
             return
         }
         if (number.isBlank()) {
-            statusView.text = "Enter a phone number"
+            showStatus(getString(R.string.enter_number), StatusTone.WARN)
             return
         }
         CallBus.party = partyName?.takeIf { it.isNotBlank() } ?: number
@@ -289,7 +662,8 @@ class MainActivity : AppCompatActivity() {
         CallBus.connectedAt = 0
         CallBus.muted = false
         CallBus.speakerOn = false
-        CallBus.publish("setup", "Calling")
+        CallBus.held = false
+        CallBus.publish("setup", getString(R.string.calling))
         render()
         CallService.start(this, CallService.ACTION_DIAL, host(), token(), number, null)
     }
@@ -302,7 +676,8 @@ class MainActivity : AppCompatActivity() {
         CallBus.connectedAt = 0
         CallBus.muted = false
         CallBus.speakerOn = false
-        CallBus.publish("setup", "Answering")
+        CallBus.held = false
+        CallBus.publish("setup", getString(R.string.calling))
         render()
         CallService.start(this, CallService.ACTION_ANSWER, host(), token(), null, id)
     }
@@ -314,13 +689,23 @@ class MainActivity : AppCompatActivity() {
             val phone = try {
                 PhoneClient(host(), tab)
             } catch (error: Exception) {
-                main.post { statusView.text = error.message ?: "Decline failed" }
+                main.post {
+                    if (isDestroyed) return@post
+                    val text = error.message ?: getString(R.string.decline_failed)
+                    showStatus(text, StatusTone.BAD)
+                    if (callVisible == true) callStateView.text = text
+                }
                 return@execute
             }
             try {
                 phone.hangup(id)
             } catch (error: Exception) {
-                main.post { statusView.text = error.message ?: "Decline failed" }
+                main.post {
+                    if (isDestroyed) return@post
+                    val text = error.message ?: getString(R.string.decline_failed)
+                    showStatus(text, StatusTone.BAD)
+                    if (callVisible == true) callStateView.text = text
+                }
             } finally {
                 phone.close()
             }
@@ -338,8 +723,11 @@ class MainActivity : AppCompatActivity() {
             setText(host())
             hint = getString(R.string.host)
             setSelection(text?.length ?: 0)
-            val pad = (20 * resources.displayMetrics.density).toInt()
+            background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_search)
+            val pad = dp(16)
             setPadding(pad, pad, pad, pad)
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text))
+            setHintTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_faint))
         }
         AlertDialog.Builder(this)
             .setTitle(R.string.host)
@@ -348,14 +736,14 @@ class MainActivity : AppCompatActivity() {
                 val saved = try {
                     PhoneClient.cleanHost(input.text?.toString().orEmpty())
                 } catch (error: Exception) {
-                    statusView.text = error.message ?: "Enter the host"
+                    showStatus(error.message ?: getString(R.string.set_host), StatusTone.WARN)
                     return@setPositiveButton
                 }
                 getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_HOST, saved).apply()
                 poller?.close()
                 poller = null
                 line = null
-                statusView.text = "Connecting…"
+                showStatus(getString(R.string.connecting), StatusTone.MUTED)
                 refresh()
             }
             .setNegativeButton(android.R.string.cancel, null)
@@ -366,7 +754,8 @@ class MainActivity : AppCompatActivity() {
         val address = host()
         if (address.isEmpty()) {
             main.post {
-                if (!onCallScreen()) statusView.text = "Set the host"
+                if (isDestroyed) return@post
+                if (!onCallScreen()) showStatus(getString(R.string.set_host), StatusTone.WARN)
                 line = null
                 render()
             }
@@ -384,7 +773,8 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (error: Exception) {
                 main.post {
-                    if (!onCallScreen()) statusView.text = error.message ?: "Cannot reach the host"
+                    if (isDestroyed) return@post
+                    if (!onCallScreen()) showStatus(error.message ?: getString(R.string.cannot_reach), StatusTone.BAD)
                 }
                 return@execute
             }
@@ -392,11 +782,13 @@ class MainActivity : AppCompatActivity() {
                 phone.status()
             } catch (error: Exception) {
                 main.post {
-                    if (!onCallScreen()) statusView.text = error.message ?: "Cannot reach the host"
+                    if (isDestroyed) return@post
+                    if (!onCallScreen()) showStatus(error.message ?: getString(R.string.cannot_reach), StatusTone.BAD)
                 }
                 return@execute
             }
             main.post {
+                if (isDestroyed) return@post
                 line = next
                 render()
             }
@@ -412,83 +804,334 @@ class MainActivity : AppCompatActivity() {
         val current = line
         val calling = onCallScreen()
         val incoming = isIncoming(current)
-        val busy = current?.ownership == "other"
-        val showCall = calling || incoming
-        dialer.visibility = if (showCall) View.GONE else View.VISIBLE
-        callScreen.visibility = if (showCall) View.VISIBLE else View.GONE
-        if (!showCall) {
-            statusView.text = when {
-                CallBus.phase == "error" -> CallBus.message
-                busy -> "Line busy"
-                current == null -> statusView.text
-                current.registered -> "Ready"
-                else -> current.registrationStatus.ifBlank { "Not registered" }
+        setCallVisible(calling || incoming)
+        if (!calling && !incoming) {
+            val busy = current?.ownership == "other"
+            when {
+                CallBus.phase == "error" -> showStatus(CallBus.message, StatusTone.BAD)
+                busy -> showStatus(getString(R.string.line_busy), StatusTone.WARN)
+                current == null -> Unit
+                current.registered -> showStatus(getString(R.string.ready), StatusTone.OK)
+                else -> showStatus(current.registrationStatus.ifBlank { getString(R.string.not_registered) }, StatusTone.MUTED)
             }
-            callButton.isEnabled = host().isNotEmpty() && current?.registered == true && numberText().isNotBlank() && !busy
-            showHistory(current?.history.orEmpty())
+            updateDialAffordance(current)
+            if (current != null || host().isEmpty()) showHistory(current?.history.orEmpty())
+            setPulsing(false)
             return
         }
         if (CallBus.phase == "ended" && endedAt == 0L) endedAt = SystemClock.elapsedRealtime()
-        val title = when {
+        val remoteNumber = when {
             incoming -> PhoneClient.displayRemote(current?.remote.orEmpty())
+            numberText().isNotBlank() -> numberText().trim()
+            else -> PhoneClient.displayRemote(current?.remote.orEmpty())
+        }
+        val contact = ContactsDirectory.find(directory, remoteNumber)
+        val title = when {
+            incoming -> contact?.name ?: remoteNumber.ifBlank { getString(R.string.unknown) }
             partyName?.isNotBlank() == true -> partyName!!
+            contact?.name?.isNotBlank() == true && remoteNumber.isNotBlank() -> contact.name
             CallBus.party.isNotBlank() -> CallBus.party
-            else -> numberText().ifBlank { "Unknown" }
+            else -> remoteNumber.ifBlank { getString(R.string.unknown) }
         }
         peerView.text = title
-        avatar.text = title.firstOrNull { it.isLetterOrDigit() }?.uppercaseChar()?.toString() ?: "#"
+        val showNumber = remoteNumber.isNotBlank() && !remoteNumber.equals(title, true)
+        peerNumber.visibility = if (showNumber) View.VISIBLE else View.GONE
+        peerNumber.text = remoteNumber
         callStateView.text = callCaption(incoming)
+        callStateView.setTextColor(
+            ContextCompat.getColor(
+                this,
+                when {
+                    incoming -> R.color.accent
+                    CallBus.held -> R.color.status_warn
+                    else -> R.color.text_muted
+                },
+            ),
+        )
+        PersonBinder.bindAvatar(avatarPhoto, avatar, title, contact?.largePhotoUri ?: contact?.photoUri)
+        avatar.contentDescription = title
         val inProgress = CallBus.phase == "setup" || CallBus.phase == "live"
         callControls.visibility = if (inProgress) View.VISIBLE else View.GONE
         hangupButton.visibility = if (inProgress) View.VISIBLE else View.GONE
         incomingActions.visibility = if (incoming) View.VISIBLE else View.GONE
-        muteButton.text = if (CallBus.muted) "Muted" else "Mute"
-        speakerButton.text = if (CallBus.speakerOn) "Speaker on" else "Speaker"
+        if (inProgress) {
+            styleControl(
+                muteButton,
+                muteLabel,
+                CallBus.muted,
+                if (CallBus.muted) R.drawable.ic_mic_off else R.drawable.ic_mic,
+                getString(if (CallBus.muted) R.string.unmute else R.string.mute),
+            )
+            styleControl(
+                holdButton,
+                holdLabel,
+                CallBus.held,
+                R.drawable.ic_hold,
+                getString(if (CallBus.held) R.string.resume else R.string.hold),
+            )
+            styleControl(
+                speakerButton,
+                speakerLabel,
+                CallBus.speakerOn,
+                R.drawable.ic_speaker,
+                getString(if (CallBus.speakerOn) R.string.speaker_off else R.string.speaker),
+            )
+        }
+        setPulsing(incoming || (CallBus.phase == "setup" && !CallBus.held))
     }
 
     private fun callCaption(incoming: Boolean): String {
-        if (CallBus.phase == "ended") return CallBus.message.ifBlank { "Call ended" }
-        if (incoming) return "Incoming call"
-        if (CallBus.lineState == "active" && CallBus.connectedAt > 0L) {
+        if (CallBus.phase == "ended") return CallBus.message.ifBlank { getString(R.string.call_ended) }
+        if (incoming) return getString(R.string.incoming_call)
+        val clock = if (CallBus.lineState == "active" && CallBus.connectedAt > 0L) {
             val seconds = ((SystemClock.elapsedRealtime() - CallBus.connectedAt) / 1000).toInt().coerceAtLeast(0)
-            return "%d:%02d".format(seconds / 60, seconds % 60)
+            "%d:%02d".format(seconds / 60, seconds % 60)
+        } else {
+            null
         }
-        return if (CallBus.lineState == "ringing") "Ringing" else "Calling"
+        if (CallBus.held) {
+            return if (clock == null) getString(R.string.on_hold) else getString(R.string.on_hold_timed, clock)
+        }
+        if (clock != null) return clock
+        return if (CallBus.lineState == "ringing") getString(R.string.ringing) else getString(R.string.calling)
+    }
+
+    private fun updateDialAffordance(current: LineStatus?) {
+        val typed = numberText().trim()
+        val showDelete = typed.isNotEmpty()
+        if ((backspace.visibility == View.VISIBLE) != showDelete) {
+            backspace.visibility = if (showDelete) View.VISIBLE else View.GONE
+        }
+        val known = partyName?.takeIf { it.isNotBlank() && !it.equals(typed, true) }
+            ?: ContactsDirectory.find(directory, typed)?.name?.takeIf { it.isNotBlank() && !it.equals(typed, true) }
+        if (known.isNullOrBlank()) {
+            matchName.visibility = View.GONE
+        } else {
+            matchName.visibility = View.VISIBLE
+            matchName.text = known
+        }
+        val enabled = host().isNotEmpty() && current?.registered == true && typed.isNotBlank() && current.ownership != "other"
+        callButton.isEnabled = enabled
+        callButton.alpha = if (enabled) 1f else 0.38f
+    }
+
+    private fun setCallVisible(show: Boolean) {
+        if (callVisible == show) return
+        val first = callVisible == null
+        callVisible = show
+        dialer.animate().cancel()
+        callScreen.animate().cancel()
+        if (first) {
+            callScreen.alpha = 1f
+            callScreen.visibility = if (show) View.VISIBLE else View.GONE
+            dialer.visibility = if (show) View.GONE else View.VISIBLE
+            dialer.alpha = 1f
+            return
+        }
+        if (show) {
+            dialer.visibility = View.VISIBLE
+            dialer.alpha = 1f
+            callScreen.alpha = 0f
+            callScreen.visibility = View.VISIBLE
+            callScreen.animate().alpha(1f).setDuration(220).withEndAction {
+                if (callVisible == true) dialer.visibility = View.GONE
+            }.start()
+        } else {
+            dialer.alpha = 0f
+            dialer.visibility = View.VISIBLE
+            dialer.animate().alpha(1f).setDuration(220).start()
+            callScreen.animate().alpha(0f).setDuration(180).withEndAction {
+                if (callVisible != true) {
+                    callScreen.visibility = View.GONE
+                    callScreen.alpha = 1f
+                }
+            }.start()
+        }
+    }
+
+    private fun setPulsing(on: Boolean) {
+        if (pulsing == on) return
+        pulsing = on
+        pulseAnimators.forEach { it.cancel() }
+        pulseAnimators.clear()
+        if (!on) {
+            pulseRing.animate().cancel()
+            pulseRing.alpha = 0f
+            pulseRing.scaleX = 1f
+            pulseRing.scaleY = 1f
+            return
+        }
+        val interpolator = AccelerateDecelerateInterpolator()
+        listOf(
+            ObjectAnimator.ofFloat(pulseRing, View.SCALE_X, 0.94f, 1.1f),
+            ObjectAnimator.ofFloat(pulseRing, View.SCALE_Y, 0.94f, 1.1f),
+            ObjectAnimator.ofFloat(pulseRing, View.ALPHA, 0.18f, 0.72f),
+        ).forEach { animator ->
+            animator.duration = 1100
+            animator.repeatMode = ValueAnimator.REVERSE
+            animator.repeatCount = ValueAnimator.INFINITE
+            animator.interpolator = interpolator
+            animator.start()
+            pulseAnimators.add(animator)
+        }
+    }
+
+    private fun styleControl(button: ImageButton, label: TextView, active: Boolean, icon: Int, description: String) {
+        val stamp = "$active:$icon"
+        if (button.tag == stamp) return
+        button.tag = stamp
+        button.setImageResource(icon)
+        button.setBackgroundResource(if (active) R.drawable.bg_control_on else R.drawable.bg_control)
+        button.backgroundTintList = null
+        button.imageTintList = ColorStateList.valueOf(
+            ContextCompat.getColor(this, if (active) R.color.on_control_on else R.color.text),
+        )
+        label.setTextColor(ContextCompat.getColor(this, if (active) R.color.text else R.color.text_muted))
+        button.contentDescription = description
     }
 
     private fun showHistory(calls: List<RecentCall>) {
-        val shown = calls.take(8)
-        val signature = shown.joinToString("|") { "${it.startedAt}:${it.outcome}:${it.remote}:${it.duration}" }
-        if (history.tag == signature) return
-        history.tag = signature
-        history.removeAllViews()
-        recentLabel.visibility = if (shown.isEmpty()) View.GONE else View.VISIBLE
-        shown.forEach { entry -> history.addView(historyRow(entry)) }
+        val signature = calls.joinToString("|") { "${it.startedAt}:${it.outcome}:${it.remote}:${it.duration}" } + "#" + directory.size
+        historyCache = calls
+        if (!historyReady || signature != historySignature) {
+            historyReady = true
+            historySignature = signature
+            publishRecents()
+        }
     }
 
-    private fun historyRow(entry: RecentCall): TextView {
+    private fun publishRecents() {
+        val filtered = if (historyFilter == "missed") historyCache.filter { it.outcome == "missed" } else historyCache
+        recentAdapter.submit(filtered.map { recentRow(it) })
+        recentEmpty.visibility = if (historyReady && filtered.isEmpty()) View.VISIBLE else View.GONE
+        recentEmpty.text = getString(if (historyFilter == "missed") R.string.no_missed else R.string.no_recents)
+        val missed = historyCache.any { it.outcome == "missed" }
+        missedDot.visibility = if (missed) View.VISIBLE else View.GONE
+        tabRecents.contentDescription = getString(if (missed) R.string.recents_missed else R.string.recents)
+    }
+
+    private fun recentRow(entry: RecentCall): PersonRow {
         val number = PhoneClient.displayRemote(entry.remote)
-        val whenText = if (entry.startedAt > 0) DateFormat.getTimeFormat(this).format(Date(entry.startedAt)) else ""
-        val detail = when (entry.outcome) {
-            "missed" -> "Missed"
-            "unanswered" -> "No answer"
-            else -> {
-                val duration = entry.duration
-                when {
-                    duration != null && duration > 0 -> "%d:%02d".format(duration / 60, duration % 60)
-                    entry.direction == "incoming" -> "Incoming"
-                    else -> "Outgoing"
-                }
-            }
+        val contact = ContactsDirectory.find(directory, number)
+        val title = contact?.name ?: number
+        val kind = when (entry.outcome) {
+            "missed" -> getString(R.string.missed)
+            "unanswered" -> getString(R.string.no_answer)
+            else -> getString(if (entry.direction == "incoming") R.string.incoming else R.string.outgoing)
         }
-        return TextView(this).apply {
-            text = listOf(number, detail, whenText).filter { it.isNotBlank() }.joinToString("  ·  ")
-            setTextColor(if (entry.outcome == "missed") 0xFFE7B2B2.toInt() else 0xFFF4F7F5.toInt())
-            textSize = 16f
-            setPadding(0, 28, 0, 28)
-            setOnClickListener { setNumber(number, null) }
+        val duration = entry.duration?.takeIf { it > 0 }?.let { "%d:%02d".format(it / 60, it % 60) }
+        val whenText = formatWhen(entry.startedAt)
+        val subtitle = buildList {
+            if (contact != null && !number.equals(title, true)) add(number)
+            add(kind)
+            if (duration != null) add(duration)
+            if (whenText.isNotBlank()) add(whenText)
+        }.joinToString(" · ")
+        return PersonRow(
+            title = title,
+            subtitle = subtitle,
+            number = number,
+            name = contact?.name,
+            photoUri = contact?.photoUri,
+            missed = entry.outcome == "missed",
+            direction = entry.direction,
+            favorite = favorites.isFavorite(number),
+            showFavorite = true,
+        )
+    }
+
+    private fun publishContacts() {
+        val granted = hasContactsPermission()
+        val query = contactQuery.text?.toString().orEmpty().trim()
+        val waiting = granted && directory.isEmpty() && contactsLoadedAt == 0L
+        val source = when {
+            !granted || waiting -> emptyList()
+            query.isEmpty() -> directory
+            else -> ContactsDirectory.search(directory, query, 80)
+        }
+        contactAdapter.submit(source.map { contactRow(it, favorites.isFavorite(it.number)) })
+        contactsEmpty.visibility = if (!waiting && source.isEmpty()) View.VISIBLE else View.GONE
+        contactsEmptyText.text = when {
+            !granted -> getString(R.string.contacts_permission_body)
+            query.isNotEmpty() -> getString(R.string.no_matches)
+            else -> getString(R.string.no_contacts)
+        }
+        allowContacts.visibility = if (granted) View.GONE else View.VISIBLE
+    }
+
+    private fun publishFavorites() {
+        val rows = favorites.list().map { favorite ->
+            val contact = ContactsDirectory.find(directory, favorite.number)
+            val title = contact?.name ?: favorite.name.ifBlank { favorite.number }
+            PersonRow(
+                title = title,
+                subtitle = favorite.number,
+                number = favorite.number,
+                name = contact?.name ?: favorite.name.ifBlank { null },
+                photoUri = contact?.photoUri ?: favorite.photoUri,
+                favorite = true,
+                showFavorite = true,
+            )
+        }
+        favoriteAdapter.submit(rows)
+        favoritesEmpty.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
+    }
+
+    private fun contactRow(contact: PhoneContact, favorite: Boolean, showFavorite: Boolean = true): PersonRow {
+        return PersonRow(
+            title = contact.name,
+            subtitle = listOfNotNull(contact.label, contact.number).distinct().joinToString(" · "),
+            number = contact.number,
+            name = contact.name,
+            photoUri = contact.photoUri,
+            favorite = favorite,
+            showFavorite = showFavorite,
+        )
+    }
+
+    private fun formatWhen(at: Long): String {
+        if (at <= 0L) return ""
+        val now = Calendar.getInstance()
+        val then = Calendar.getInstance().apply { timeInMillis = at }
+        val sameDay = now.get(Calendar.YEAR) == then.get(Calendar.YEAR) &&
+            now.get(Calendar.DAY_OF_YEAR) == then.get(Calendar.DAY_OF_YEAR)
+        val flags = if (sameDay) {
+            DateUtils.FORMAT_SHOW_TIME
+        } else {
+            DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_ABBREV_MONTH or DateUtils.FORMAT_SHOW_TIME
+        }
+        return DateUtils.formatDateTime(this, at, flags)
+    }
+
+    private fun showStatus(text: String, tone: StatusTone) {
+        statusView.text = text
+        val color = when (tone) {
+            StatusTone.OK -> R.color.status_ok
+            StatusTone.WARN -> R.color.status_warn
+            StatusTone.BAD -> R.color.danger
+            StatusTone.MUTED -> R.color.text_muted
+        }
+        statusView.setTextColor(ContextCompat.getColor(this, color))
+    }
+
+    private fun tap(view: View) {
+        view.animate().cancel()
+        view.scaleX = 0.94f
+        view.scaleY = 0.94f
+        view.animate().scaleX(1f).scaleY(1f).setDuration(140).start()
+        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+    }
+
+    private fun keySizeDp(): Int {
+        val height = resources.configuration.screenHeightDp
+        return when {
+            height < 520 -> 52
+            height < 680 -> 62
+            else -> 72
         }
     }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     private fun token(): String {
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
@@ -503,9 +1146,13 @@ class MainActivity : AppCompatActivity() {
         return bytes.joinToString("") { "%02x".format(it) }
     }
 
+    private data class KeySpec(val digit: String, val letters: String, val description: String)
+
     companion object {
         private const val PREFS = "airfiber"
         private const val KEY_HOST = "host"
         private const val KEY_TOKEN = "token"
+        private const val STATE_PAGE = "page"
+        private const val STATE_FILTER = "filter"
     }
 }
