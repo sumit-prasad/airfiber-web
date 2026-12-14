@@ -27,3 +27,6 @@ apps/android/*.iml
 apps/android/**/*.iml
 apps/android/**/*.apk
 apps/android/**/*.aab
+apps/android/*.jks
+apps/android/*.keystore
+apps/android/keystore.properties
